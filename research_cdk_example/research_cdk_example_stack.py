@@ -4,7 +4,9 @@ from aws_cdk import (
     Duration,
     CfnOutput,
     CfnParameter,
-    RemovalPolicy, Tags,
+    RemovalPolicy, Tags, Token,
+    Validations,
+    Acknowledgment,
     aws_s3 as _s3,
     aws_s3_notifications as _s3n,
     aws_lambda as _lambda,
@@ -17,7 +19,7 @@ from aws_cdk import (
     aws_events_targets as _targets,
 )
 from constructs import Construct
-from .queue_disabling_budget import QueueDisablingBudget
+from .scoped_function import scoped_function
 
 COST_TAG="research-stack-id"
 
@@ -29,6 +31,7 @@ class ResearchCdkExampleStack(Stack):
         vpc = _ec2.Vpc(self, "ResearchVPC", 
             max_azs=1
         )
+        vpc.add_flow_log("FlowLog")
 
         # Create an EC2 compute resource
         compute_environment = _batch.ManagedEc2EcsComputeEnvironment(
@@ -37,6 +40,11 @@ class ResearchCdkExampleStack(Stack):
             vpc=vpc,
             instance_classes=[_ec2.InstanceClass.C6A],
         )
+
+        Validations.of(compute_environment).acknowledge(Acknowledgment(
+            id="AwsSolutions-IAM4[Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role]",
+            reason="AWS Batch's documented instance role policy for ECS container instances.",
+        ))
 
         compute_environment.tags.set_tag(key=COST_TAG, value=self.node.addr,
                                          apply_to_launched_instances=True)
@@ -55,15 +63,27 @@ class ResearchCdkExampleStack(Stack):
         )
 
         # Create a job definition for the word_count container
+        container = _batch.EcsEc2ContainerDefinition(self, "ContainerDefinition",
+            image=_ecs.ContainerImage.from_asset("job_definitions/word_count"),
+            memory=Size.mebibytes(1000),
+            cpu=1,
+            job_role=job_role,
+        )
+        Validations.of(container.execution_role).acknowledge(
+            Acknowledgment(
+                id="AwsSolutions-IAM5[Resource::*]",
+                reason="ecr:GetAuthorizationToken does not support resource-level permissions.",
+            ),
+            Acknowledgment(
+                id=f"AwsSolutions-IAM5[Resource::{self._nag_arn('logs', 'log-group:/aws/batch/job:*')}]",
+                reason="AWS Batch writes job logs to streams in the /aws/batch/job log group.",
+            ),
+        )
+
         job_def = _batch.EcsJobDefinition(
             self,
             "WordCountJob",
-            container=_batch.EcsEc2ContainerDefinition(self, "ContainerDefinition",
-                image=_ecs.ContainerImage.from_asset("job_definitions/word_count"),
-                memory=Size.mebibytes(1000),
-                cpu=1,
-                job_role=job_role,
-            ),
+            container=container,
             retry_attempts=3,
             timeout=Duration.days(1),
         )
@@ -77,6 +97,7 @@ class ResearchCdkExampleStack(Stack):
             encryption=_s3.BucketEncryption.S3_MANAGED,
             removal_policy=RemovalPolicy.DESTROY,
             auto_delete_objects=True,
+            enforce_ssl=True,
         )
 
         output_bucket = _s3.Bucket(
@@ -85,13 +106,20 @@ class ResearchCdkExampleStack(Stack):
             encryption=_s3.BucketEncryption.S3_MANAGED,
             removal_policy=RemovalPolicy.DESTROY,
             auto_delete_objects=True,
+            enforce_ssl=True,
         )
 
+        for bucket in (input_bucket, output_bucket):
+            Validations.of(bucket).acknowledge(Acknowledgment(
+                id="AwsSolutions-S1",
+                reason="Example stack; server access logging not required.",
+            ))
+
         # Create the lambda function which will respond to files arriving
-        bucket_arrival_function = _lambda.Function(
+        bucket_arrival_function = scoped_function(
             self,
             "BucketArrival",
-            runtime=_lambda.Runtime.PYTHON_3_9,
+            runtime=_lambda.Runtime.PYTHON_3_15,
             code=_lambda.Code.from_asset("lambda/bucket_arrival"),
             handler="bucket_arrival.handler",
             # Environment variables tell the lambda where to submit jobs
@@ -112,21 +140,43 @@ class ResearchCdkExampleStack(Stack):
         # Allow lambda function to submit jobs
         job_def.grant_submit_job(bucket_arrival_function, job_queue)
 
-        # Give the lambda and job_role the permissions they need on
-        # the S3 buckets
-        input_bucket.grant_read(job_role)
-        output_bucket.grant_write(job_role)
+        # The job reads one input object and writes one output object, so
+        # grant only those actions. Object keys are not known in advance.
+        job_role.add_to_policy(_iam.PolicyStatement(
+            actions=["s3:GetObject"],
+            resources=[input_bucket.arn_for_objects("*")],
+        ))
+        job_role.add_to_policy(_iam.PolicyStatement(
+            actions=["s3:PutObject"],
+            resources=[output_bucket.arn_for_objects("*")],
+        ))
+        Validations.of(job_role).acknowledge(*[
+            Acknowledgment(
+                id=f"AwsSolutions-IAM5[Resource::<{self.get_logical_id(bucket.node.default_child)}.Arn>/*]",
+                reason="Jobs process arbitrary object keys uploaded by users.",
+            )
+            for bucket in (input_bucket, output_bucket)
+        ])
+
+        # CDK's singleton handler that configures S3 bucket notifications
+        notifications_handler = self.node.try_find_child(
+            "BucketNotificationsHandler050a0587b7544547bf325f094a3db834"
+        )
+        Validations.of(notifications_handler).acknowledge(Acknowledgment(
+            id="AwsSolutions-IAM4[Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]",
+            reason="CDK-managed custom resource handler; its role is not configurable.",
+        ))
 
         # Specify email destination as parameter
         email = CfnParameter(
             self,
             "Notification Email",
             description="Email adress job success/failures will be sent to",
-            allowed_pattern="\w+(\w+\.)*\w*@(\w+\.)+(\w+)",
+            allowed_pattern=r"\w+(\w+\.)*\w*@(\w+\.)+(\w+)",
         )
 
         # Create an SNS topic for notifications
-        topic = _sns.Topic(self, "JobCompletionTopic")
+        topic = _sns.Topic(self, "JobCompletionTopic", enforce_ssl=True)
 
         if email.value_as_string != "":
             # Subscribe to it
@@ -150,14 +200,22 @@ class ResearchCdkExampleStack(Stack):
             targets=[_targets.SnsTopic(topic)],
         )
 
-        budget = QueueDisablingBudget(
-            self, "StackBudget", email=email.value_as_string, cost_tag=COST_TAG
-        )
-        budget.disable_jobqueue_on_alert(job_queue)
-
-        Tags.of(self).add(key=COST_TAG, value=self.node.addr)
+        # Exposed so a QueueDisablingBudgetStack can track and disable this stack
+        self.job_queue = job_queue
+        self.cost_tag_value = self.node.addr
+        Tags.of(self).add(key=COST_TAG, value=self.cost_tag_value)
 
         # Print out the bucket names
         CfnOutput(self, "InputBucketName", value=input_bucket.bucket_name)
         CfnOutput(self, "OutputBucketName", value=output_bucket.bucket_name)
         CfnOutput(self, "QueueName", value=job_queue.job_queue_name)
+
+    def _nag_arn(self, service: str, resource: str) -> str:
+        """Render an ARN in this stack the way cdk-nag prints it in finding IDs."""
+        def show(value: str, pseudo: str) -> str:
+            return f"<AWS::{pseudo}>" if Token.is_unresolved(value) else value
+
+        partition = show(self.partition, "Partition")
+        region = show(self.region, "Region")
+        account = show(self.account, "AccountId")
+        return f"arn:{partition}:{service}:{region}:{account}:{resource}"

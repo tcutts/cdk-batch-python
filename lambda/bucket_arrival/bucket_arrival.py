@@ -2,14 +2,15 @@ import boto3
 import os
 import re
 import pprint
+from typing import Dict, Any
 
 batch = boto3.client("batch")
 
-def handler(event, context):
+def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     obj_key = event["Records"][0]["s3"]["object"]["key"]
     bucket = event["Records"][0]["s3"]["bucket"]["name"]
 
-    job_environment = [
+    job_environment : list[Dict[str, str]] = [
         {"name": "S3_OUTPUT_BUCKET", "value": os.environ["OUTPUT_BUCKET"]},
         {"name": "S3_INPUT_BUCKET", "value": bucket},
         {"name": "S3_INPUT_OBJECT", "value": obj_key},
@@ -28,7 +29,7 @@ def handler(event, context):
             jobDefinition=jobDef,
             containerOverrides={"environment": job_environment},
         )
-        response = {"status": "success", "key": obj_key, "job": job}
+        response : Dict[str, Any] = {"status": "success", "key": obj_key, "job": job}
         pprint.pp({"Response": response})
         return response
     except Exception as e:

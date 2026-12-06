@@ -64,14 +64,19 @@ entirely in Python, to illustrate the principles.
 1. Install a virtualenv: ```python3 -m venv .venv```
 1. Activate the virtualenv: ```source .venv/bin/activate``` on MacOS/Linux, or ```.venv\Scripts\activate.bat``` on Windows
 1. Install the python modules needed:  ```pip install -r requirements.txt```
-1. If you've never used CDK before, run ```cdk bootstrap```
+1. Run ```cdk bootstrap```. This bootstraps both regions the app deploys to: your default region, and `us-east-1` for the budget stack.
 1. In order for the budget to work correctly, you need to have access to your billing information, and [activate the cost allocation tag](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/activate-built-in-tags.html) `research-stack-id` .  Note this can take up to 24 hours to take effect, and resources created before the activation will not be counted in the budget.
 
 ## Deploy the stack
 
 ```bash
-cdk deploy --parameters NotificationEmail=youraddress@example.com --parameters BudgetLimit=100
+cdk deploy --all --parameters NotificationEmail=youraddress@example.com --parameters ResearchCdkExampleBudget:BudgetLimit=100
 ```
+
+This deploys two stacks. `ResearchCdkExampleStack` holds the Batch resources and goes to your
+default region. `ResearchCdkExampleBudget` holds the budget and goes to `us-east-1`, because
+CloudFormation does not support `AWS::Budgets::Budget` in every region. When the budget is
+exceeded, a Lambda function in the budget stack disables the job queue in your default region.
 
 Make a note of the name of the input and output buckets that were created.
 
